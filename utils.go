@@ -20,11 +20,10 @@ func init() {
 
 func getTermDimensions() (col, row uint) {
 	ws := &winsize{}
-	retCode, _, _ := syscall.Syscall(syscall.SYS_IOCTL, uintptr(syscall.Stdin), uintptr(syscall.TIOCGWINSZ), uintptr(unsafe.Pointer(ws)))
-	if int(retCode) == -1 {
+	retCode, _, _ := syscall.Syscall(syscall.SYS_IOCTL, uintptr(syscall.Stdout), uintptr(syscall.TIOCGWINSZ), uintptr(unsafe.Pointer(ws)))
+	if int(retCode) == -1 || ws.Col == 0 || ws.Row == 0 {
 		col = 80
 		row = 40
-		//panic(errno)
 	} else {
 		col = uint(ws.Col)
 		row = uint(ws.Row)
@@ -38,18 +37,21 @@ func printSep(f *os.File, format string, a ...interface{}) {
 	sc := "-"
 	i := fmt.Sprintf(format, a...)
 	if raw {
-		fmt.Fprintf(out, "#	%s %s\n", strings.Repeat(sc, lm), i)
+		fmt.Fprintf(f, "#\t%s %s\n", strings.Repeat(sc, lm), i)
 		return
 	}
 	w := int(wColNb) // Separator width will match terminal width.
+	if w <= 0 {
+		w = 80
+	}
 	li := len(i)
 	ri := w - li - lm
 	if ri < 0 {
 		// two lines (the sep then the insert)
-		fmt.Fprintf(out, "%s\n%s\n", strings.Repeat(sc, w), i)
+		fmt.Fprintf(f, "%s\n%s\n", strings.Repeat(sc, w), i)
 	} else {
 		// one line with the insert in the sep
-		fmt.Fprintf(out, "%s%s%s\n", strings.Repeat(sc, lm), i, strings.Repeat(sc, ri))
+		fmt.Fprintf(f, "%s%s%s\n", strings.Repeat(sc, lm), i, strings.Repeat(sc, ri))
 	}
 }
 
@@ -63,28 +65,23 @@ func troff() {
 	traceOn = false
 }
 
-var readBuffer [2048]byte // Used as temp storage for content of files in /proc/[PID]. stat and statm are short files (<400 bytes).
-
-// fastRead reads a short file using a single static common buffer.
-// WARNING: Desigend to be fast but has absolutly no guards against concurrent use or big files. (single common  small buffer with no mutex)
-func fastRead(fn string) ([]byte, error) {
-	//traceCaller(3, "fr: %s", fn)
-	// TODO build a special cgo call to open and bypass the need to allocate the path name?
-	// give an int to C and use a char[] buffer in C?
-	f, err := os.OpenFile(fn, syscall.O_RDONLY, 0) // 	Skip the Open() call.
+// fastRead reads a short file (such as /proc/[PID]/stat or statm, both < 400
+// bytes) into the caller-provided buffer. Using a caller buffer avoids a
+// shared package-level buffer and keeps concurrent readers isolated.
+func fastRead(fn string, buf []byte) ([]byte, error) {
+	f, err := os.OpenFile(fn, syscall.O_RDONLY, 0) // Skip the Open() call.
 	if err != nil {
-		//trace("open err=%s", err)
-		//fmt.Printf("fr: open failed: %s\n", fn)
 		return nil, err
 	}
-	n, err := f.Read(readBuffer[:])
+	n, err := f.Read(buf)
 	f.Close()
+	if n < 0 {
+		n = 0
+	}
 	if err != nil && err != io.EOF {
-		//fmt.Printf("fr: read failed: %s\n", fn)
 		return nil, err
 	}
-	//fmt.Printf("fr: read ok: %s\n", fn)
-	return readBuffer[0:n], nil
+	return buf[:n], nil
 }
 
 // WARNING: to be fast this function assumes that we are on the first digit of the integer to parse.
@@ -102,41 +99,53 @@ func fastParseInt(s []byte, i int) (res int64, index int) {
 }
 
 // Search s for the previous integer.
-// Assume we are scaning a file structured like /proc/[pid]/status where we have lines like: key : value.
-//In this case we assume i is pointing between the EOL and last digit of the interger and value is an int followed by an optional unit. eg: VmSwap:	     384 kB
+// Assume we are scanning a file structured like /proc/[pid]/status where we have lines like: key : value.
+// In this case we assume i points at the last digit of the integer and value is an int followed by an optional unit.
+// eg: VmSwap:	     384 kB
 func fastParsePrevInt(s []byte, i int) (res int64) {
-	m := int64(1)
-	j := i
-	for ; j >= 0; j-- { // search backward for a digit.
-		c := s[j]
-		switch {
-		case '0' <= c && c <= '9':
-			break
-		case c == ':':
-			return res // should not happen, only guards against anomalous file
-		}
+	if len(s) == 0 {
+		return 0
 	}
-	for ; j >= 0; j-- {
-		c := s[i]
-		if c < '0' || '9' < c {
-			return res
+	if i >= len(s) {
+		i = len(s) - 1
+	}
+	for i >= 0 && (s[i] < '0' || s[i] > '9') {
+		if s[i] == ':' {
+			return 0
 		}
-		res += m * int64(c-'0')
+		i--
+	}
+	if i < 0 {
+		return 0
+	}
+	start := i
+	for start >= 0 && s[start] >= '0' && s[start] <= '9' {
+		start--
+	}
+	start++
+	m := int64(1)
+	for j := i; j >= start; j-- {
+		res += m * int64(s[j]-'0')
 		m *= 10
 	}
 	return res
 }
 
-// fastParseUntil returns the string between current position and first occurence of delim (delim not included) or end of string. index points on the delim.
+// fastParseUntil returns the string between current position and first occurrence of delim (delim not included) or end of string. index points on the delim.
 func fastParseUntil(s []byte, i int, delim byte) (res string, index int) {
+	if i < 0 {
+		i = 0
+	}
+	if i > len(s) {
+		i = len(s)
+	}
 	si := i
-	sl := len(s)
-	for ; i < sl; i++ {
+	for ; i < len(s); i++ {
 		if s[i] == delim {
 			return string(s[si:i]), i
 		}
 	}
-	return string(s[si : i-1]), i
+	return string(s[si:]), len(s)
 }
 
 func min(a, b int) int {
@@ -162,6 +171,9 @@ func max64(a, b int64) int64 {
 
 func findNextIndex(s []byte, start int, char byte) int {
 	sl := len(s)
+	if start < 0 {
+		start = 0
+	}
 	for ; start < sl; start++ {
 		if s[start] == char {
 			return start
@@ -170,7 +182,7 @@ func findNextIndex(s []byte, start int, char byte) int {
 	return sl
 }
 
-// UInt64Slice attaches the methods of Interface to []int, sorting in increasing order.
+// UInt64Slice attaches the methods of Interface to []uint64, sorting in increasing order.
 type UInt64Slice []uint64
 
 func (p UInt64Slice) Len() int           { return len(p) }
@@ -187,6 +199,8 @@ type winsize struct {
 	Ypixel uint16
 }
 
+var kernelVersionRe = regexp.MustCompile("version ([^ ]+)")
+
 // kernelVersion get the Linux kernel version.
 func kernelVersion() (string, error) {
 	vb, err := ioutil.ReadFile("/proc/version")
@@ -194,8 +208,7 @@ func kernelVersion() (string, error) {
 		return "", err
 	}
 	kvs := string(vb)
-	kvr, _ := regexp.Compile("version ([^ ]+)")
-	fss := kvr.FindStringSubmatch(string(kvs))
+	fss := kernelVersionRe.FindStringSubmatch(kvs)
 	if fss != nil {
 		return fss[1], nil
 	}
